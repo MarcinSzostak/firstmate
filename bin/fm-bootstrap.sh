@@ -66,11 +66,11 @@
 #          refresh relays any completed fm-fleet-sync.sh output before the
 #          aggregate timeout skip line with timeout and elapsed seconds.
 #          Set FM_FLEET_PRUNE=0 to skip branch pruning during that refresh.
-#          Set FM_BOOTSTRAP_DETECT_ONLY=1 to skip the five MUTATING sweeps
+#          Set FM_BOOTSTRAP_DETECT_ONLY=1 to skip the six MUTATING sweeps
 #          (PR-check migration, secondmate_sync, secondmate_liveness_sweep,
-#          x_mode_setup, fleet_sync) while still printing every read-only detect line
-#          above; the TANGLE line switches to advisory-only wording with no
-#          checkout command. Used by
+#          x_mode_setup, lavish_watch_setup, fleet_sync) while still printing
+#          every read-only detect line above; the TANGLE line switches to
+#          advisory-only wording with no checkout command. Used by
 #          fm-session-start.sh's read-only path when another live session holds
 #          the fleet lock, so a second concurrent session never race-mutates
 #          PR-check artifacts, secondmate homes, X-mode artifacts, project
@@ -98,6 +98,8 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 . "$SCRIPT_DIR/fm-config-inherit-lib.sh"
 # shellcheck source=bin/fm-x-lib.sh disable=SC1091
 . "$SCRIPT_DIR/fm-x-lib.sh"
+# shellcheck source=bin/fm-lavish-lib.sh disable=SC1091
+. "$SCRIPT_DIR/fm-lavish-lib.sh"
 # shellcheck source=bin/fm-backend.sh disable=SC1091
 . "$SCRIPT_DIR/fm-backend.sh"
 
@@ -698,6 +700,21 @@ EOF
   echo "FMX: X mode on - relay poll armed via state/x-watch.check.sh; 30s watcher cadence in config/x-mode.env"
 }
 
+# Permanent Lavish feedback sensor (always on, no opt-in token unlike X mode):
+# drops one idempotent artifact, state/lavish-watch.check.sh, a byte-static
+# identity shim the watcher validates before invoking bin/fm-lavish-poll.sh
+# directly (docs/configuration.md "Lavish feedback sensor"). A machine without
+# lavish-axi installed still gets the shim; fm-lavish-poll.sh itself is the
+# hard no-op in that case. Best-effort and silent either way, matching every
+# other steady-state-silent mutating sweep in this file: a write failure just
+# means the sensor stays inert until a later bootstrap run succeeds.
+lavish_watch_setup() {
+  local shim="$STATE/lavish-watch.check.sh"
+  mkdir -p "$STATE" 2>/dev/null || return 0
+  fm_lavish_poll_shim_valid "$shim" "$FM_HOME" "$FM_ROOT" && return 0
+  x_mode_write_if_changed "$shim" "$(fm_lavish_poll_shim_content "$FM_HOME" "$FM_ROOT")" 700 || return 0
+}
+
 crew_dispatch_validate() {
   local file err
   file="$CONFIG/crew-dispatch.json"
@@ -859,6 +876,7 @@ if [ "${FM_BOOTSTRAP_DETECT_ONLY:-0}" != 1 ]; then
   secondmate_liveness_sweep
   secondmate_sync
   x_mode_setup
+  lavish_watch_setup
   fleet_sync
 fi
 exit 0

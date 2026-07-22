@@ -31,7 +31,12 @@
 #                          wake payload itself, not just repetition, forces a
 #                          closer look instead of another routine supervision
 #                          resume. Unless afk is active.
-#   check: <script>: <out> authenticated check output, always actionable
+#   check: <script>: <out> authenticated check output, always actionable; for
+#                          state/lavish-watch.check.sh (bin/fm-lavish-poll.sh, the
+#                          permanent Lavish feedback sensor) <out> is one or more
+#                          "lavish-feedback: <inbox-file> (session: <board>)" pointer
+#                          lines - a normal timeout or "waiting" poll is silent and
+#                          never reaches this line
 #   check: rejected unauthenticated state checks: <paths>
 #                          unsafe state checks were refused without execution
 #   heartbeat              fleet-scan backstop found an unsurfaced captain-relevant
@@ -76,6 +81,9 @@ mkdir -p "$STATE"
 . "$SCRIPT_DIR/fm-x-lib.sh"
 # shellcheck source=bin/fm-check-lib.sh
 . "$SCRIPT_DIR/fm-check-lib.sh"
+# Permanent Lavish feedback sensor identity-shim helpers (state/lavish-watch.check.sh).
+# shellcheck source=bin/fm-lavish-lib.sh
+. "$SCRIPT_DIR/fm-lavish-lib.sh"
 # Parent-owned secondmate missed-report guards: durable pending-reply
 # expectations created by fm-send on marked secondmate requests. The tick is
 # cheap when no records exist and never scrapes secondmate conversation.
@@ -780,6 +788,18 @@ while :; do
         if fmx_poll_shim_valid "$c" "$FM_HOME" "$FM_ROOT" \
           && [ -f "$FM_ROOT/bin/fm-x-poll.sh" ] && [ ! -L "$FM_ROOT/bin/fm-x-poll.sh" ]; then
           FM_HOME="$FM_HOME" run_check_capture "$FM_ROOT/bin/fm-x-poll.sh" || exit 1
+          out=$FM_CHECK_RESULT
+        else
+          rejected_checks="$rejected_checks $c"
+          continue
+        fi
+      elif [ "$(basename "$c")" = lavish-watch.check.sh ]; then
+        if fm_lavish_poll_shim_valid "$c" "$FM_HOME" "$FM_ROOT" \
+          && [ -f "$FM_ROOT/bin/fm-lavish-poll.sh" ] && [ ! -L "$FM_ROOT/bin/fm-lavish-poll.sh" ]; then
+          # Each dispatch is a short reconciliation pass (arm/reap/re-arm
+          # tracked tmux listeners), never a synchronous per-board wait, so
+          # the shared $CHECK_TIMEOUT is plenty regardless of board count.
+          FM_HOME="$FM_HOME" run_check_capture "$FM_ROOT/bin/fm-lavish-poll.sh" || exit 1
           out=$FM_CHECK_RESULT
         else
           rejected_checks="$rejected_checks $c"
