@@ -1,17 +1,11 @@
 #!/usr/bin/env bash
 # tests/fm-lavish-poll.test.sh - behavior tests for the permanent Lavish
 # feedback sensor (bin/fm-lavish-poll.sh): discovery from a fake lavish-axi,
-# the persistent-listener lifecycle (arm / leave-alive / finish-persist-rearm
-# / reap-on-close), collision safety, durable full-payload persistence before
-# wake, and the real foreground-checkpoint integration.
-#
-# Every test isolates a REAL tmux server on a private socket (`-L`), the same
-# pattern as tests/fm-backend-tmux-smoke.test.sh, so this suite never touches
-# the host's actual tmux sessions. lavish-axi itself is faked: the fake's
-# `poll` subcommand blocks until the test explicitly releases it (a "release"
-# marker file), which is what proves the sensor's poll call is a genuine
-# unbounded long-poll rather than a bounded one - a real `--timeout-ms` call
-# would return immediately regardless of the release marker.
+# the dead-poll detection condition (pending_prompts > 0 and no live poll
+# process, via a fake `ps`), owning-task resolution from worktree=, the
+# wake-once-per-episode marker lifecycle, and the real foreground-checkpoint
+# integration. The sensor must NEVER call `lavish-axi poll` - every test
+# asserts that directly from the fake's invocation log.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -19,39 +13,30 @@ set -u
 # shellcheck source=bin/fm-lavish-lib.sh
 . "$ROOT/bin/fm-lavish-lib.sh"
 
-command -v tmux >/dev/null 2>&1 || { echo "skip: tmux not found"; exit 0; }
-REAL_TMUX=$(command -v tmux)
 TMP_ROOT=$(fm_test_tmproot fm-lavish-poll)
-
 SENSOR="$ROOT/bin/fm-lavish-poll.sh"
 
-# --- fixture: fake lavish-axi + socket-isolated tmux shim -------------------
+# --- fixture: fake lavish-axi + fake ps --------------------------------------
 #
-# make_env <name> sets these globals: ENV_HOME, ENV_PATH,
-# ENV_SESSIONS_FILE (test writes the sessions[N]{...} listing here),
-# ENV_RELEASE_DIR (touch <slug>.release to let a blocked poll return;
-# <slug>.payload holds the text it prints), ENV_LOG (argv log, one line per
-# lavish-axi invocation), ENV_SOCKET (private tmux socket name for direct
-# tmux assertions in the test body).
+# make_env <name> sets: ENV_HOME, ENV_PATH, ENV_PS_BIN (pass as
+# FM_LAVISH_PS_BIN, never shadowed onto plain "ps" - see below),
+# ENV_SESSIONS_FILE (test writes the sessions[N]{...} listing here, one row
+# per board with its pending_prompts), ENV_PS_FILE (test writes fake
+# `ps -eww -o args=` output lines here to simulate which processes, if any,
+# are live), ENV_LOG (argv log, one line per lavish-axi invocation - used to
+# assert `poll` is never called).
 ENV_HOME=''
 ENV_PATH=''
+ENV_PS_BIN=''
 ENV_SESSIONS_FILE=''
-ENV_RELEASE_DIR=''
+ENV_PS_FILE=''
 ENV_LOG=''
-ENV_SOCKET=''
 
 make_env() {
-  local name=$1 home fakebin socket
+  local name=$1 home fakebin
   home="$TMP_ROOT/$name/home"
   fakebin="$TMP_ROOT/$name/fakebin"
-  socket="fm-lavish-test-$name-$$"
-  mkdir -p "$home/state" "$fakebin" "$TMP_ROOT/$name/release"
-
-  cat > "$fakebin/tmux" <<SH
-#!/usr/bin/env bash
-exec "$REAL_TMUX" -L "$socket" "\$@"
-SH
-  chmod +x "$fakebin/tmux"
+  mkdir -p "$home/state" "$fakebin"
 
   cat > "$fakebin/lavish-axi" <<SH
 #!/usr/bin/env bash
@@ -60,75 +45,45 @@ if [ "\$#" -eq 0 ]; then
   cat "$TMP_ROOT/$name/sessions.txt" 2>/dev/null
   exit 0
 fi
-if [ "\$1" = poll ]; then
-  file=\$2
-  for a in "\$@"; do
-    case "\$a" in --timeout-ms*) printf 'TIMEOUT_MS_USED:%s\n' "\$a" >> "$TMP_ROOT/$name/log.txt" ;; esac
-  done
-  slug=\$(printf '%s' "\$file" | tr -c 'A-Za-z0-9' '-')
-  slug=\$(printf '%s' "\$slug" | sed 's/-\{2,\}/-/g; s/^-//; s/-\$//')
-  slug=\${slug: -40}
-  release="$TMP_ROOT/$name/release/\$slug.release"
-  i=0
-  while [ ! -e "\$release" ]; do
-    sleep 0.05
-    i=\$((i + 1))
-    [ "\$i" -lt 400 ] || exit 0
-  done
-  cat "$TMP_ROOT/$name/release/\$slug.payload" 2>/dev/null
-  exit 0
-fi
 exit 0
 SH
   chmod +x "$fakebin/lavish-axi"
 
+  # A dedicated fake-ps binary, referenced ONLY via FM_LAVISH_PS_BIN (never
+  # shadowed onto PATH as plain "ps"): fm-watch.sh's own run_check_capture
+  # uses the REAL system ps internally (`ps -o pgid= -p <pid>`) to track its
+  # child's process group, and a PATH-wide ps fake that ignores its
+  # arguments would corrupt that bookkeeping and get the check killed.
+  : > "$TMP_ROOT/$name/ps.txt"
+  cat > "$fakebin/fake-ps" <<SH
+#!/usr/bin/env bash
+printf 'PID TTY TIME CMD\n'
+cat "$TMP_ROOT/$name/ps.txt" 2>/dev/null
+exit 0
+SH
+  chmod +x "$fakebin/fake-ps"
+
   ENV_HOME=$home
   ENV_PATH="$fakebin:${FM_TEST_BASE_PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
+  ENV_PS_BIN="$fakebin/fake-ps"
   ENV_SESSIONS_FILE="$TMP_ROOT/$name/sessions.txt"
-  ENV_RELEASE_DIR="$TMP_ROOT/$name/release"
+  ENV_PS_FILE="$TMP_ROOT/$name/ps.txt"
   ENV_LOG="$TMP_ROOT/$name/log.txt"
-  ENV_SOCKET=$socket
   : > "$ENV_LOG"
-  kill_test_tmux "$socket"
-  CREATED_SOCKETS+=("$socket")
 }
 
-kill_test_tmux() {
-  "$REAL_TMUX" -L "$1" kill-server >/dev/null 2>&1 || true
+run_sensor() {
+  PATH="$ENV_PATH" FM_HOME="$ENV_HOME" FM_STATE_OVERRIDE="$ENV_HOME/state" \
+    FM_LAVISH_PS_BIN="$ENV_PS_BIN" "$SENSOR"
 }
 
-# Kill every private tmux socket this suite created, on ANY exit (including a
-# fail() mid-test, which exits directly) - not just the happy path - so a
-# failing test never leaves an orphaned tmux server or a listener blocked
-# forever on a release marker that will now never come.
-CREATED_SOCKETS=()
-fm_lavish_test_cleanup() {
-  local s
-  for s in "${CREATED_SOCKETS[@]:-}"; do
-    [ -n "$s" ] && kill_test_tmux "$s"
-  done
-}
-trap fm_lavish_test_cleanup EXIT
-
-run_sensor() {  # <env-name-vars already set via make_env>
-  PATH="$ENV_PATH" FM_HOME="$ENV_HOME" FM_STATE_OVERRIDE="$ENV_HOME/state" "$SENSOR"
-}
-
-slug_of() {  # must mirror bin/fm-lavish-poll.sh's fm_slug() exactly, including
-             # the last-40-chars truncation, or a long test tmp path diverges
-             # from the real window/meta name the sensor actually used.
-  local s
-  s=$(printf '%s' "$1" | tr -c 'A-Za-z0-9' '-')
-  s=$(printf '%s' "$s" | sed 's/-\{2,\}/-/g; s/^-//; s/-$//')
-  s=${s: -40}
-  printf '%s' "${s:-lavish}"
-}
-
-write_sessions() {  # <file1> [<file2> ...] all treated as open
-  local f rows="" n=0
-  for f in "$@"; do
+write_sessions() {  # <file>:<pending> [<file>:<pending> ...] all open
+  local spec f pending rows="" n=0
+  for spec in "$@"; do
+    f=${spec%:*}
+    pending=${spec##*:}
     n=$((n + 1))
-    rows="$rows  $f,open,\"http://127.0.0.1:4387/session/x$n\",0
+    rows="$rows  $f,open,\"http://127.0.0.1:4387/session/x$n\",$pending
 "
   done
   {
@@ -137,224 +92,179 @@ write_sessions() {  # <file1> [<file2> ...] all treated as open
   } > "$ENV_SESSIONS_FILE"
 }
 
-release_board() {  # <file> <payload-text>
-  local file=$1 payload=$2 slug
-  slug=$(slug_of "$file")
-  printf '%s\n' "$payload" > "$ENV_RELEASE_DIR/$slug.payload"
-  : > "$ENV_RELEASE_DIR/$slug.release"
+set_live_poller() {  # <file> - fake ps reports one process polling <file>
+  printf '4242 ?? 0:00 lavish-axi poll %s\n' "$1" > "$ENV_PS_FILE"
 }
 
-session_name() {  # derive the sensor's own tmux session name from FM_HOME,
-                   # mirroring bin/fm-lavish-poll.sh's home_slug()
-  if command -v shasum >/dev/null 2>&1; then
-    printf 'fm-lavish-%s' "$(printf '%s' "$ENV_HOME" | shasum -a 256 2>/dev/null | cut -c1-12)"
-  else
-    printf 'fm-lavish-%s' "$(printf '%s' "$ENV_HOME" | sha256sum 2>/dev/null | cut -c1-12)"
-  fi
+clear_live_pollers() {
+  : > "$ENV_PS_FILE"
 }
 
-wait_until() {  # <timeout-samples> <cmd...>
-  local n=$1 i=0
-  shift
-  while [ "$i" -lt "$n" ]; do
-    "$@" && return 0
-    sleep 0.05
-    i=$((i + 1))
-  done
-  return 1
+slug_of() {  # must mirror bin/fm-lavish-poll.sh's fm_slug() exactly
+  local s
+  s=$(printf '%s' "$1" | tr -c 'A-Za-z0-9' '-')
+  s=$(printf '%s' "$s" | sed 's/-\{2,\}/-/g; s/^-//; s/-$//')
+  s=${s: -40}
+  printf '%s' "${s:-lavish}"
 }
 
-window_exists() {  # <session> <window>
-  "$REAL_TMUX" -L "$ENV_SOCKET" list-windows -t "$1" -F '#{window_name}' 2>/dev/null | grep -qx "$2"
+alert_marker() {  # <file>
+  printf '%s/state/lavish-alerts/%s.alert' "$ENV_HOME" "$(slug_of "$1")"
 }
 
-session_exists() {
-  "$REAL_TMUX" -L "$ENV_SOCKET" has-session -t "$1" 2>/dev/null
-}
-
-test_discovers_multiple_boards_and_arms_listeners_no_timeout_flag() {
-  make_env multi
-  local board_a="$TMP_ROOT/multi/board one.html" board_b="$TMP_ROOT/multi/board-two.html" sess
-  write_sessions "$board_a" "$board_b"
+test_dead_poll_with_pending_wakes_once_with_task_owner() {
+  make_env owner
+  local worktree="$TMP_ROOT/owner/worktree" board queue
+  mkdir -p "$worktree/inner"
+  board="$worktree/inner/board.html"
+  printf 'worktree=%s\n' "$worktree" > "$ENV_HOME/state/task-abc.meta"
+  write_sessions "$board:2"
+  clear_live_pollers
   run_sensor
-  sess=$(session_name)
-  wait_until 60 window_exists "$sess" "fm-lavish-$(slug_of "$board_a")" \
-    || fail "listener window for board with a space in its name was not armed"
-  wait_until 60 window_exists "$sess" "fm-lavish-$(slug_of "$board_b")" \
-    || fail "listener window for second board was not armed"
-  assert_no_grep "TIMEOUT_MS_USED" "$ENV_LOG" \
-    "the persistent listener poll must never pass --timeout-ms"
-  assert_grep "poll $board_a" "$ENV_LOG" "board with a space was not polled by its exact path"
-  kill_test_tmux "$ENV_SOCKET"
-  pass "discovers multiple open boards (including one with a space in its filename) and arms a real unbounded listener for each"
-}
-
-test_second_reconciliation_leaves_running_listener_alone() {
-  make_env stable
-  local board="$TMP_ROOT/stable/board.html" sess before after
-  write_sessions "$board"
-  run_sensor
-  sess=$(session_name)
-  wait_until 60 window_exists "$sess" "fm-lavish-$(slug_of "$board")" \
-    || fail "listener was not armed on first pass"
-  before=$("$REAL_TMUX" -L "$ENV_SOCKET" list-panes -t "$sess:fm-lavish-$(slug_of "$board")" -F '#{pane_pid}')
-  run_sensor
-  after=$("$REAL_TMUX" -L "$ENV_SOCKET" list-panes -t "$sess:fm-lavish-$(slug_of "$board")" -F '#{pane_pid}')
-  [ "$before" = "$after" ] || fail "a still-running listener was replaced instead of left alone (pid $before -> $after)"
-  [ "$(grep -c '^argv:poll' "$ENV_LOG")" -eq 1 ] \
-    || fail "a second reconciliation pass re-polled a board whose listener was still alive"
-  kill_test_tmux "$ENV_SOCKET"
-  pass "a board whose listener is still running is left untouched on the next reconciliation pass"
-}
-
-test_finished_listener_persists_full_payload_before_wake_then_rearms() {
-  make_env finish
-  local board="$TMP_ROOT/finish/board.html" sess win inbox queue payload new_pid
-  payload='session:
-  file: '"$board"'
-  status: feedback
-prompts[1]{text}:
-  "please fix the header"
-layout_warnings[1]{message}:
-  "minor overflow, persistent"
-next_step: "Apply the requested changes."'
-  write_sessions "$board"
-  run_sensor
-  sess=$(session_name)
-  win="$sess:fm-lavish-$(slug_of "$board")"
-  wait_until 60 window_exists "$sess" "fm-lavish-$(slug_of "$board")" || fail "listener was not armed"
-  release_board "$board" "$payload"
-  wait_until 100 sh -c "$REAL_TMUX -L '$ENV_SOCKET' list-panes -t '$win' -F '#{pane_dead}' 2>/dev/null | grep -qx 1" \
-    || fail "released listener never finished"
-  run_sensor
-  inbox="$ENV_HOME/state/lavish-inbox"
-  [ -d "$inbox" ] || fail "inbox directory was never created"
-  [ "$(find "$inbox" -name '*.txt' | wc -l | tr -d '[:space:]')" -eq 1 ] \
-    || fail "expected exactly one persisted feedback file"
-  assert_grep "please fix the header" "$(find "$inbox" -name '*.txt' | head -1)" \
-    "persisted file is missing the full multiline prompt text"
-  assert_grep "minor overflow, persistent" "$(find "$inbox" -name '*.txt' | head -1)" \
-    "persisted file dropped the layout_warnings the CLI returned"
-  assert_grep "session: $board" "$(find "$inbox" -name '*.txt' | head -1)" \
-    "persisted file lost its session pointer metadata"
+  assert_no_grep 'argv:poll' "$ENV_LOG" "the sensor must never call lavish-axi poll"
+  assert_present "$(alert_marker "$board")" "no alert marker was written for a dead poll with pending feedback"
   queue="$ENV_HOME/state/.wake-queue"
-  assert_present "$queue" "no wake was queued for the finished listener's feedback"
-  assert_grep "check" "$queue" "queued wake is not a check kind"
-  assert_grep "lavish-inbox" "$queue" "queued wake does not point at the persisted inbox file"
-  wait_until 60 window_exists "$sess" "fm-lavish-$(slug_of "$board")" \
-    || fail "board was not immediately re-armed with a fresh listener after finishing"
-  new_pid=$("$REAL_TMUX" -L "$ENV_SOCKET" list-panes -t "$win" -F '#{pane_pid}')
-  [ -n "$new_pid" ] || fail "re-armed listener has no live pane"
-  kill_test_tmux "$ENV_SOCKET"
-  pass "a finished listener's complete multiline payload (including layout_warnings) is persisted and queued before the board is immediately re-armed"
+  assert_present "$queue" "no wake was queued for the dead poll"
+  assert_grep "$(printf '\tcheck\t')" "$queue" "queued wake is not a check kind"
+  assert_grep "$board" "$queue" "queued wake does not name the board"
+  assert_grep "task-abc" "$queue" "queued wake did not resolve the owning task from worktree="
+  assert_grep "2 pending" "$queue" "queued wake dropped the pending feedback count"
+  pass "a board with pending feedback and no live poller wakes once, naming its owning task, without ever polling"
 }
 
-test_waiting_result_is_silent_and_still_rearms() {
-  make_env waiting
-  local board="$TMP_ROOT/waiting/board.html" sess win
-  write_sessions "$board"
+test_no_pending_feedback_is_silent() {
+  make_env quiet
+  local board="$TMP_ROOT/quiet/board.html"
+  write_sessions "$board:0"
+  clear_live_pollers
   run_sensor
-  sess=$(session_name)
-  win="$sess:fm-lavish-$(slug_of "$board")"
-  wait_until 60 window_exists "$sess" "fm-lavish-$(slug_of "$board")" || fail "listener was not armed"
-  release_board "$board" 'session:
-  file: '"$board"'
-  status: waiting
-next_step: "No user feedback arrived before the optional timeout."'
-  wait_until 100 sh -c "$REAL_TMUX -L '$ENV_SOCKET' list-panes -t '$win' -F '#{pane_dead}' 2>/dev/null | grep -qx 1" \
-    || fail "released listener never finished"
+  assert_absent "$(alert_marker "$board")" "a board with zero pending feedback must never raise an alert"
+  assert_absent "$ENV_HOME/state/.wake-queue" "a board with zero pending feedback must never queue a wake"
+  assert_no_grep 'argv:poll' "$ENV_LOG" "the sensor must never call lavish-axi poll"
+  pass "a board with no pending feedback is silent regardless of listener state"
+}
+
+test_live_listener_suppresses_the_alert() {
+  make_env live
+  local board="$TMP_ROOT/live/board.html"
+  write_sessions "$board:5"
+  set_live_poller "$board"
   run_sensor
-  assert_absent "$ENV_HOME/state/lavish-inbox" "a waiting status must never be persisted"
-  assert_absent "$ENV_HOME/state/.wake-queue" "a waiting status must never queue a wake"
-  wait_until 60 window_exists "$sess" "fm-lavish-$(slug_of "$board")" \
-    || fail "board was not re-armed after a plain waiting result"
-  kill_test_tmux "$ENV_SOCKET"
-  pass "a waiting poll result is silent (no persist, no wake) but the board is still re-armed"
+  assert_absent "$(alert_marker "$board")" "a board someone is actively polling must never raise an alert"
+  assert_absent "$ENV_HOME/state/.wake-queue" "a board someone is actively polling must never queue a wake"
+  assert_no_grep 'argv:poll' "$ENV_LOG" "the sensor must never call lavish-axi poll, even to check liveness"
+  pass "a board with a live poll process is left alone even with pending feedback"
 }
 
-window_gone() {  # <session> <window>
-  ! window_exists "$1" "$2"
+test_dead_poll_wakes_only_once_per_episode() {
+  make_env once
+  local board="$TMP_ROOT/once/board.html" queue count
+  write_sessions "$board:3"
+  clear_live_pollers
+  run_sensor
+  run_sensor
+  run_sensor
+  queue="$ENV_HOME/state/.wake-queue"
+  count=$(grep -c "$board" "$queue")
+  [ "$count" -eq 1 ] || fail "expected exactly 1 queued wake across 3 passes of the same still-dead episode, got $count"
+  pass "a still-dead board is not re-woken on every reconciliation pass"
 }
 
-test_closed_board_reaps_listener_with_no_rearm() {
+test_recovery_clears_the_alert_and_allows_a_future_rewake() {
+  make_env recover
+  local board="$TMP_ROOT/recover/board.html" queue count
+  write_sessions "$board:4"
+  clear_live_pollers
+  run_sensor
+  assert_present "$(alert_marker "$board")" "alert marker was not created for the initial dead episode"
+
+  # The board recovers: someone starts polling it.
+  set_live_poller "$board"
+  run_sensor
+  assert_absent "$(alert_marker "$board")" "alert marker was not cleared once the board was polled again"
+
+  # It goes dead again later (a genuinely new episode): must be able to re-wake.
+  clear_live_pollers
+  write_sessions "$board:1"
+  run_sensor
+  assert_present "$(alert_marker "$board")" "a fresh dead episode after recovery did not raise a new alert"
+  queue="$ENV_HOME/state/.wake-queue"
+  count=$(grep -c "$board" "$queue")
+  [ "$count" -eq 2 ] || fail "expected 2 queued wakes across two distinct dead episodes, got $count"
+  pass "recovery clears the alert, and a later fresh dead episode can wake again"
+}
+
+test_closed_board_clears_its_alert() {
   make_env closed
-  local board="$TMP_ROOT/closed/board.html" sess window_name
-  write_sessions "$board"
+  local board="$TMP_ROOT/closed/board.html"
+  write_sessions "$board:2"
+  clear_live_pollers
   run_sensor
-  sess=$(session_name)
-  window_name="fm-lavish-$(slug_of "$board")"
-  wait_until 60 window_exists "$sess" "$window_name" || fail "listener was not armed"
+  assert_present "$(alert_marker "$board")" "alert marker was not created before the board closed"
   write_sessions
   run_sensor
-  wait_until 40 window_gone "$sess" "$window_name" \
-    || fail "listener for a closed board was left running instead of being torn down"
-  kill_test_tmux "$ENV_SOCKET"
-  pass "a listener for a board that is no longer open is torn down with no re-arm"
+  assert_absent "$(alert_marker "$board")" "a closed board's alert marker was not cleaned up"
+  pass "a board that is no longer open has its alert marker cleaned up"
 }
 
-test_overlapping_reconciliation_does_not_duplicate() {
-  make_env race
-  local board="$TMP_ROOT/race/board.html" sess win count p1 p2
-  payload='session:
-  file: '"$board"'
-  status: feedback
-prompts[1]{text}:
-  "concurrent feedback"'
-  write_sessions "$board"
+test_unowned_board_wakes_with_unknown_task() {
+  make_env unowned
+  local board="$TMP_ROOT/unowned/board.html" queue
+  write_sessions "$board:1"
+  clear_live_pollers
   run_sensor
-  sess=$(session_name)
-  win="$sess:fm-lavish-$(slug_of "$board")"
-  wait_until 60 window_exists "$sess" "fm-lavish-$(slug_of "$board")" || fail "listener was not armed"
-  release_board "$board" "$payload"
-  wait_until 100 sh -c "$REAL_TMUX -L '$ENV_SOCKET' list-panes -t '$win' -F '#{pane_dead}' 2>/dev/null | grep -qx 1" \
-    || fail "released listener never finished"
-  ( run_sensor ) &
-  p1=$!
-  ( run_sensor ) &
-  p2=$!
-  wait "$p1" "$p2"
-  count=$(find "$ENV_HOME/state/lavish-inbox" -name '*.txt' 2>/dev/null | wc -l | tr -d '[:space:]')
-  [ "$count" -eq 1 ] || fail "two overlapping reconciliation passes produced $count persisted files instead of exactly 1"
-  count=$(grep -c $'\t' "$ENV_HOME/state/.wake-queue" 2>/dev/null || echo 0)
-  [ "$count" -eq 1 ] || fail "two overlapping reconciliation passes queued $count wakes instead of exactly 1"
-  kill_test_tmux "$ENV_SOCKET"
-  pass "two overlapping reconciliation passes never double-persist or double-wake the same finished listener"
+  queue="$ENV_HOME/state/.wake-queue"
+  assert_grep "task unknown" "$queue" "a board matching no tracked task's worktree should resolve to task unknown, not fail silently"
+  pass "a board matching no tracked task's worktree still wakes, naming the task as unknown"
 }
 
-test_real_foreground_checkpoint_surfaces_lavish_feedback() {
+test_multiple_boards_handled_independently() {
+  make_env multi
+  local dead="$TMP_ROOT/multi/dead board.html" alive="$TMP_ROOT/multi/alive-board.html" idle="$TMP_ROOT/multi/idle-board.html"
+  write_sessions "$dead:2" "$alive:3" "$idle:0"
+  set_live_poller "$alive"
+  run_sensor
+  assert_present "$(alert_marker "$dead")" "the genuinely dead board (with a space in its name) was not alerted"
+  assert_absent "$(alert_marker "$alive")" "the actively-polled board was incorrectly alerted"
+  assert_absent "$(alert_marker "$idle")" "the zero-pending board was incorrectly alerted"
+  assert_no_grep 'argv:poll' "$ENV_LOG" "the sensor must never call lavish-axi poll"
+  pass "three boards in different states (dead, live, idle) are each handled correctly in one pass, including a filename with a space"
+}
+
+test_real_foreground_checkpoint_surfaces_dead_poll() {
   make_env checkpoint
-  local board="$TMP_ROOT/checkpoint/board.html" shim out status sess win
-  write_sessions "$board"
+  local board="$TMP_ROOT/checkpoint/board.html" shim out status
+  write_sessions "$board:1"
+  clear_live_pollers
   mkdir -p "$ENV_HOME/state"
   # Arm the shim exactly the way bin/fm-bootstrap.sh's lavish_watch_setup does
-  # (same generator function, so it is byte-identical to what fm_lavish_poll_shim_valid
-  # expects), without running full bootstrap: the watcher only ever dispatches
-  # this sensor through the byte-validated shim.
+  # (same generator function, so it is byte-identical to what
+  # fm_lavish_poll_shim_valid expects), without running full bootstrap.
   shim="$ENV_HOME/state/lavish-watch.check.sh"
   fm_lavish_poll_shim_content "$ENV_HOME" "$ROOT" > "$shim"
   chmod 700 "$shim"
 
   out="$TMP_ROOT/checkpoint/checkpoint.out"
   PATH="$ENV_PATH" FM_HOME="$ENV_HOME" FM_STATE_OVERRIDE="$ENV_HOME/state" \
+    FM_LAVISH_PS_BIN="$ENV_PS_BIN" \
     FM_POLL=1 FM_SIGNAL_GRACE=1 FM_CHECK_INTERVAL=1 FM_HEARTBEAT=999999 \
     "$ROOT/bin/fm-watch-checkpoint.sh" --seconds 8 > "$out" 2>&1
   status=$?
-  sess=$(session_name)
-  win="$sess:fm-lavish-$(slug_of "$board")"
-  if [ "$status" -eq 0 ]; then
-    assert_contains "$(cat "$out")" "check:" \
-      "the real foreground checkpoint did not surface a check: wake for the armed listener"
-  fi
-  wait_until 60 window_exists "$sess" "fm-lavish-$(slug_of "$board")" \
-    || fail "the real watch cycle (via the foreground checkpoint) never armed a listener for the discovered board"
-  kill_test_tmux "$ENV_SOCKET"
-  pass "the real foreground checkpoint dispatches the sensor through the shared check sweep and arms a listener within its bound, without waiting indefinitely"
+  expect_code 0 "$status" "the real foreground checkpoint should surface the dead-poll check wake and exit 0"
+  assert_contains "$(cat "$out")" "check:" \
+    "the real foreground checkpoint did not surface a check: wake for the dead poll"
+  assert_contains "$(cat "$out")" "$board" \
+    "the surfaced wake did not name the board"
+  assert_no_grep 'argv:poll' "$ENV_LOG" "the sensor must never call lavish-axi poll"
+  pass "the real foreground checkpoint dispatches the sensor through the shared check sweep and surfaces the dead-poll wake within its bound, without waiting indefinitely"
 }
 
-test_discovers_multiple_boards_and_arms_listeners_no_timeout_flag
-test_second_reconciliation_leaves_running_listener_alone
-test_finished_listener_persists_full_payload_before_wake_then_rearms
-test_waiting_result_is_silent_and_still_rearms
-test_closed_board_reaps_listener_with_no_rearm
-test_overlapping_reconciliation_does_not_duplicate
-test_real_foreground_checkpoint_surfaces_lavish_feedback
+test_dead_poll_with_pending_wakes_once_with_task_owner
+test_no_pending_feedback_is_silent
+test_live_listener_suppresses_the_alert
+test_dead_poll_wakes_only_once_per_episode
+test_recovery_clears_the_alert_and_allows_a_future_rewake
+test_closed_board_clears_its_alert
+test_unowned_board_wakes_with_unknown_task
+test_multiple_boards_handled_independently
+test_real_foreground_checkpoint_surfaces_dead_poll

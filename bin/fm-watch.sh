@@ -34,9 +34,13 @@
 #   check: <script>: <out> authenticated check output, always actionable; for
 #                          state/lavish-watch.check.sh (bin/fm-lavish-poll.sh, the
 #                          permanent Lavish feedback sensor) <out> is one or more
-#                          "lavish-feedback: <inbox-file> (session: <board>)" pointer
-#                          lines - a normal timeout or "waiting" poll is silent and
-#                          never reaches this line
+#                          "lavish-dead-poll: <board> (task: <id|unknown>, N pending)"
+#                          lines identifying a board nobody is listening to - the
+#                          sensor never polls or consumes feedback itself; resume
+#                          the named task's crewmate so IT polls and handles the
+#                          feedback. A board with no pending feedback, or with a
+#                          live listener already, is silent and never reaches
+#                          this line
 #   check: rejected unauthenticated state checks: <paths>
 #                          unsafe state checks were refused without execution
 #   heartbeat              fleet-scan backstop found an unsurfaced captain-relevant
@@ -796,9 +800,10 @@ while :; do
       elif [ "$(basename "$c")" = lavish-watch.check.sh ]; then
         if fm_lavish_poll_shim_valid "$c" "$FM_HOME" "$FM_ROOT" \
           && [ -f "$FM_ROOT/bin/fm-lavish-poll.sh" ] && [ ! -L "$FM_ROOT/bin/fm-lavish-poll.sh" ]; then
-          # Each dispatch is a short reconciliation pass (arm/reap/re-arm
-          # tracked tmux listeners), never a synchronous per-board wait, so
-          # the shared $CHECK_TIMEOUT is plenty regardless of board count.
+          # Each dispatch is a short, read-only detection pass (a bare
+          # discovery call plus process-list checks; it never polls a
+          # board), so the shared $CHECK_TIMEOUT is plenty regardless of
+          # board count.
           FM_HOME="$FM_HOME" run_check_capture "$FM_ROOT/bin/fm-lavish-poll.sh" || exit 1
           out=$FM_CHECK_RESULT
         else

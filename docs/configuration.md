@@ -347,24 +347,22 @@ These paths need `jq` to build the JSON payload, but they run before token and n
 
 Unlike X mode, this sensor is permanent and unconditional: there is no pairing token and no opt-out.
 Every locked bootstrap run (`bin/fm-bootstrap.sh`'s `lavish_watch_setup`) idempotently writes `state/lavish-watch.check.sh`, a byte-static identity shim for `bin/fm-lavish-poll.sh`, using the same authenticated-check-only contract as `state/x-watch.check.sh`: the watcher validates the shim's bytes before invoking the trusted repository script directly, and never executes arbitrary state-file content.
-A machine without `lavish-axi` or `tmux` installed still gets the shim; `fm-lavish-poll.sh` is a hard no-op in that case, so arming it never depends on either being present.
+A machine without `lavish-axi` installed still gets the shim; `fm-lavish-poll.sh` is a hard no-op in that case, so arming it never depends on it being present.
 Bootstrap is silent either way (arm, already-armed, or a write failure) - a write failure just leaves the sensor inert until a later bootstrap run succeeds.
 
-Each dispatch of `bin/fm-lavish-poll.sh` (through the watcher's authenticated check sweep, `FM_CHECK_INTERVAL` cadence) is a short reconciliation pass, not a poll itself.
-It discovers every currently open Lavish Editor board from a bare `lavish-axi` call - the CLI's own `sessions[N]{file,status,url,pending_prompts}:` listing, never a hard-coded board list - and reconciles one persistent, unbounded `lavish-axi poll <file>` (lavish-axi's own normal, non-`--timeout-ms` usage) per open board:
+The sensor never calls `lavish-axi poll` and never consumes a board's queued feedback.
+Lavish's server hands queued feedback to whichever caller polls a board first, so a sensor that polled would race the board's own author for delivery and could permanently starve the crewmate that actually has the context to act on it (apply the fix, reply in the Conversation panel, keep the review going).
+Feedback handling always stays with the author; the sensor's entire job is detecting that nobody is listening and durably waking firstmate to resume that author.
 
-- A newly discovered board with no tracked listener gets one armed.
-- A board whose listener is still running is left untouched; this is what prevents a duplicate listener or double-consuming the same board's feedback.
-- A board whose listener has finished (fresh feedback, a `layout_warnings` report, an ended session, or a crash) has its captured output persisted and queued if there is anything actionable, then is immediately re-armed with a fresh listener.
-- A tracked listener for a board that is no longer open is torn down with no re-arm, so a closed board never leaves an orphaned listener running.
+Each dispatch of `bin/fm-lavish-poll.sh` (through the watcher's authenticated check sweep, `FM_CHECK_INTERVAL` cadence) is a short, read-only detection pass:
 
-Each listener runs inside a dedicated tmux session, named `fm-lavish-<home-hash>` so concurrent firstmate homes on the same machine (main, secondmates, scout worktrees) never collide, with one window per board (`fm-lavish-<board-slug>`) whose command redirects the poll's raw stdout to `state/lavish-listeners/<board-slug>.out`.
-`state/lavish-listeners/<board-slug>.meta` records `file=`, `window=`, `outfile=`, and `armed_at=` so the next reconciliation pass recognizes an already-armed board without re-reading tmux state from scratch.
-The window's `remain-on-exit` session option keeps a finished pane's capture available for the reconciliation pass that reads it.
+1. Discover every currently open board and its `pending_prompts` count from a bare `lavish-axi` call - the CLI's own `sessions[N]{file,status,url,pending_prompts}:` listing, a non-consuming read; no board list is ever hard-coded.
+2. A board is a **dead poll** - the established condition - when `pending_prompts > 0` (the captain queued feedback) AND no OS process on the machine is currently running `lavish-axi poll <that file>` (checked with `ps -eww -o args=` and a fixed-string match on the exact file path, never by polling). `pending_prompts == 0`, or a live poll process for that file, both mean someone will see the feedback naturally, so neither wakes anything.
+3. On a first-seen dead poll, resolve the board's owning task by matching its file path as a directory prefix against every `state/*.meta` `worktree=` value in this home (`unknown` when no tracked task matches - e.g. a board opened directly in the primary checkout, or from an already-torn-down task), then durably queue one `check` wake (`bin/fm-wake-lib.sh`) naming the board, its pending count, and the task to resume.
+   A marker under `state/lavish-alerts/<board-slug>.alert` (mode 600, recording `file=`) prevents re-waking every cadence for a board that is still dead; it is removed as soon as the board is polled again (recovers) or the board closes.
 
-A "waiting" poll result, an empty capture, or a timeout on the brief discovery call is normal and silent.
-Anything else is persisted verbatim - including any `layout_warnings` the CLI returns - to a unique, collision-safe, mode-600 file under `state/lavish-inbox/` via a same-directory temp file renamed into place, before anything is queued; the durable wake this produces (`kind=check`) always points at that file rather than inlining or truncating its content.
-A dedicated lock, `state/.lavish-poll.lock`, makes an overlapping reconciliation pass a silent no-op instead of a race that could arm a duplicate listener or persist the same captured payload twice.
+A dedicated lock, `state/.lavish-poll.lock`, makes an overlapping detection pass a silent no-op rather than a race that could double-wake the same episode.
+Exit is always 0: a Lavish problem must never fail the shared watch cycle.
 
 ## Environment variables
 
@@ -415,8 +413,8 @@ FMX_X_THREAD_MAX=25     # maximum messages in one auto-split reply thread
 FMX_FOLLOWUP_MAX_AGE_SECS=604800   # local window for posting X-mode completion follow-ups (7 days)
 FMX_FOLLOWUP_MAX_COUNT=3   # local cap on X-mode completion follow-ups per linked mention
 FM_LAVISH_AXI_BIN=lavish-axi   # override binary name/path for the Lavish feedback sensor, mainly for tests
-FM_LAVISH_TMUX_BIN=tmux   # override tmux binary name/path for the Lavish feedback sensor, mainly for tests
-FM_LAVISH_DISCOVERY_BOUND_SECS=10   # external process-group bound on the sensor's brief bare `lavish-axi` discovery call only; the per-board listener poll is intentionally unbounded
+FM_LAVISH_PS_BIN=ps   # override the process-list command the sensor uses for its non-consuming liveness check, mainly for tests
+FM_LAVISH_DISCOVERY_BOUND_SECS=10   # external process-group bound on the sensor's brief bare `lavish-axi` discovery call; the sensor never polls a board, so nothing else needs bounding
 FM_LOCK_STALE_AFTER=2   # seconds before dead-pid lock records can be reclaimed; mid-acquire locks keep at least 2s grace
 FM_GUARD_GRACE=300      # seconds before guard warnings, arm health checks, and the primary turn-end guard treat a watcher beacon as stale
 FM_ARM_CONFIRM_TIMEOUT=10   # seconds fm-watch-arm waits to confirm a fresh watcher before reporting FAILED

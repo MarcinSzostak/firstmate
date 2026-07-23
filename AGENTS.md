@@ -97,8 +97,7 @@ state/               volatile runtime signals; gitignored
   .pr-check-migration-scan-v1  private marker proving the non-executing scan disabled every unsafe legacy check; .pr-check-migration-v1 separately records completed private repairs
   x-watch.check.sh   generated X-mode relay poll shim; present only when opted in (section 14)
   lavish-watch.check.sh   generated permanent Lavish feedback sensor shim; always armed, no opt-in (bin/fm-lavish-poll.sh; docs/configuration.md "Lavish feedback sensor")
-  lavish-listeners/  per-board tracked tmux-listener records (file=, window=, outfile=, armed_at=) for the Lavish feedback sensor; reconciled every dispatch
-  lavish-inbox/      durable persisted Lavish feedback payloads, one file per event, mode 600; the sensor's wake always points here, never a truncated inline copy
+  lavish-alerts/     per-board dead-poll alert markers (file=) for the Lavish feedback sensor; one per still-unresolved episode, cleared once a board is polled again or closes - the sensor only detects and wakes, it never polls or consumes feedback itself
   pending-replies/   parent-owned secondmate pending-reply records (correlation id, delivery vs reply, recovery, escalation); fm-pending-reply-lib.sh
   x-inbox/           generated X-mode pending mention payloads; fmx-respond drains it (section 14)
   x-context/         generated X-mode durable per-request reply context and one-wake offer markers, keyed by request_id; survives inbox cleanup and expires within seven days (section 14; bin/fm-x-lib.sh)
@@ -334,7 +333,7 @@ Handle actionable wakes as follows:
 
 1. For `signal:`, read the listed event lines first, then reconcile current state only where action depends on it.
 2. For `stale:`, inspect the recorded endpoint and load `stuck-crewmate-recovery` for a stopped, looping, confused, or unresponsive worker; a deep-inspection reason also requires current-state and validation-log inspection.
-3. For `check:`, act on the named poll result, including merges, X-mode events, and persisted Lavish feedback (read the pointed-to `state/lavish-inbox/` file for the captain's complete message).
+3. For `check:`, act on the named poll result, including merges, X-mode events, and a Lavish board nobody is listening to - resume the named task's crewmate so it polls and handles the feedback itself; the sensor never consumes it.
 4. For `heartbeat:`, review the whole fleet from the structured fleet view, reconcile suspicious tasks and PR state, update the backlog, and never report an unchanged fleet as progress.
 
 When any wake reports a merged PR for a project cloned in this home, refresh that clone through the guarded fleet-sync path.
